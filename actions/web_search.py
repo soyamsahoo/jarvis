@@ -165,6 +165,43 @@ def _ddg_news(query: str, max_results: int = 8) -> list[dict]:
     return results
 
 
+def _wiki_search(query: str, max_results: int = 3) -> list[dict]:
+    """Wikipedia article search: fast, keyless background for general topics.
+
+    Never raises and returns [] on any failure, so callers can run it beside
+    DuckDuckGo and merge whatever comes back."""
+    try:
+        import re as _re
+        from urllib.parse import quote
+
+        import requests
+
+        resp = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "query", "list": "search", "srsearch": query,
+                    "srlimit": max(1, min(5, int(max_results))), "format": "json"},
+            headers={"User-Agent": "JARVIS-PersonalAssistant/1.0 (local desktop assistant)"},
+            timeout=4,
+        )
+        resp.raise_for_status()
+        rows = ((resp.json().get("query") or {}).get("search") or [])
+        out = []
+        for row in rows:
+            title = str(row.get("title") or "").strip()
+            if not title:
+                continue
+            snippet = " ".join(_re.sub(r"<[^>]+>", "", str(row.get("snippet") or "")).split())
+            out.append({
+                "title": title,
+                "snippet": snippet[:300],
+                "url": "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")),
+                "source": "Wikipedia",
+            })
+        return out
+    except Exception:
+        return []
+
+
 def _format_ddg(query: str, results: list[dict]) -> str:
     if not results:
         return f"No results found for: {query}"
@@ -241,12 +278,14 @@ def _gemini_headlines(n: int = 5) -> tuple[list[str], str]:
 # ── Modes ──────────────────────────────────────────────────────────────────────
 
 def _search(query: str) -> str:
-    """Default search — Gemini grounded, DDG fallback."""
+    """Default search — Gemini grounded, DDG fallback, Wikipedia last."""
     try:
         return _gemini_search(query)
     except Exception as e:
         _log_gemini_failure("Gemini search", e)
         results = _ddg_search(query)
+        if not results:
+            results = _wiki_search(query, max_results=5)
         return _format_ddg(query, results)
 
 
@@ -298,6 +337,8 @@ def _research(query: str) -> str:
     except Exception as e:
         _log_gemini_failure("Gemini research", e)
         results = _ddg_search(query, max_results=10)
+        if not results:
+            results = _wiki_search(query, max_results=5)
         return _format_ddg(query, results)
 
 

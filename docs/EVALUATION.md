@@ -517,8 +517,28 @@ project as evaluated; these are the deltas, not a retroactive rewrite of them.
   wait a full interval); it now clears the event only when the wait actually
   returned set. The terminal runner test runs `sys.executable` instead of a
   bare `echo`, which is a shell builtin rather than an executable on Windows.
-  Full suite: 902 tests, OK (skipped=2).
-- **Tests** — 902 stdlib `unittest` cases covering audit, watches, memory,
+  Full suite: 912 tests, OK (skipped=2).
+- **Research speed, browsing and proactive context** — `core/tasks/research.py`
+  pre-gathers each sub-question's searches and top pages concurrently before
+  its first model turn (bounded queries/pages/chars/deadline, skipping social
+  hosts, wrapped as untrusted evidence), runs multiple read-only tool calls in
+  one round together, records findings before closing a sub-question, checks
+  coverage (verified findings from independently read sources, not low
+  confidence) to finish normal budgets without an unconditional deepening pass
+  while keeping it for 20+ minute budgets, and uses the fast Gemini rung for
+  post-report verification with smart fallback. `core/tasks/tools.py` adds
+  thread-safe per-task search/document caches, parallel-safe tool set and
+  `run_parallel`; `core/tasks/engine.py` runs parallel-safe calls concurrently
+  while preserving call order/dedupe/cancellation semantics. `actions/
+  web_search.py` adds Wikipedia article search merged beside DDG and as last
+  fallback; `core/tasks/web.py` reads Wikipedia through the MediaWiki API to
+  avoid HTTP 429 on HTML for non-browser clients. `actions/proactive.py`,
+  `main.py` and `core/heartbeat.py` feed wrapped live awareness and active task
+  summaries into proactive check-ins and heartbeats. `.gitignore` covers
+  digest files and SQLite sidecars. New `tests/test_research.py` covers parallel
+  gather, caching, parallel engine calls, Wikipedia API fetch, fast-tier
+  fallback, and proactive/heartbeat wrapped context.
+- **Tests** — 912 stdlib `unittest` cases covering audit, watches, memory,
   dashboard code status/cancel endpoints and controls, terminal command runner
   approval gate/shells/timeout/audit, self-model catalog/report/prompt block,
   `/self` command and Telegram hook, `self_status` tool, continuous screen

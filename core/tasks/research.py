@@ -47,14 +47,17 @@ MEASURED ON THE FIRST LIVE RUN (4-minute budget)
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
+import threading
 import unicodedata
-from urllib.parse import urldefrag
+from urllib.parse import urldefrag, urlparse
 
 from core import outcome
 from core.tasks.brain import NoModel
 from core.tasks.engine import QUOTA_WAIT, trim_turns
+from core.tasks.tools import PARALLEL_SAFE, run_parallel
 
 MAX_SUBQ = 8
 MAX_GAPS = 3
@@ -62,6 +65,25 @@ MAX_CYCLES = 2
 MIN_SOURCES = 2
 WRITE_SHARE = 0.20            # of the time budget kept for review, writing and verifying
 MIN_WRITE_SECONDS = 45
+EXHAUSTIVE_MINUTES = 20       # budgets at least this long get one extra depth pass
+GATHER_QUERIES = 4            # plan queries run together before the first model turn
+GATHER_PAGES = 4              # pages read in full, concurrently, from those results
+GATHER_PAGE_CHARS = 6_000     # per page in the model's evidence bundle (full text kept)
+GATHER_DEADLINE_S = 18.0      # soft wait for the parallel search / fetch batch
+_SKIP_HOSTS = (
+    "twitter.com", "x.com", "facebook.com", "instagram.com", "tiktok.com",
+    "pinterest.com", "linkedin.com", "youtube.com", "youtu.be", "quora.com",
+)
+
+
+def _usable_url(url) -> bool:
+    url = str(url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    return not any(host == h or host.endswith("." + h) for h in _SKIP_HOSTS)
 
 FINDING_DECL = {
     "name": "record_finding",
@@ -159,6 +181,13 @@ def _url_key(url: str) -> str:
     return url[:-1] if url.endswith("/") else url
 
 
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 class ResearchRunner:
     def __init__(self, engine, tid: str, flags: dict, ask, tools, profile):
         self.e, self.tid, self.flags, self.ask = engine, tid, flags, ask
@@ -171,6 +200,8 @@ class ResearchRunner:
         self.used_s = float(task["used"]["seconds"])
         self.rounds = int(task["used"]["rounds"])
         self._auto_tried: set[str] = set()
+        self._io_lock = threading.RLock()
+        self._accepts_tier = _accepts_kwarg(ask, "tier")
 
     # ── task state ───────────────────────────────────────────────────────────
     def _task(self) -> dict:
@@ -225,14 +256,89 @@ class ResearchRunner:
         ups = self._state().get("user_updates") or []
         return ("\n[UPDATES FROM THE USER]\n" + "\n".join(f"- {u}" for u in ups)) if ups else ""
 
+    # ── evidence gathering ─────────────────────────────────────────────────
+    def _gather(self, sq: dict) -> str:
+        """Run the plan's searches and read the best pages for one question,
+        together, before the model's first turn on it.
+
+        The old loop asked the model for one search, waited for it, asked for
+        one page, waited for it: most of a research task's wall-clock time was
+        model turns spent choosing the next call. These searches and page reads
+        are independent, so they run in parallel once and arrive as evidence.
+        The model keeps its own search_web and fetch_page for gaps."""
+        queries = [str(q).strip() for q in (sq.get("queries") or []) if str(q).strip()][:GATHER_QUERIES]
+        if not queries:
+            return ""
+        if self._wrap() or self._left() <= self._reserve() + 15:
+            return ""
+        names = set(getattr(self.tools, "names", []) or [])
+        search_rows = getattr(self.tools, "search_rows", None)
+        if not callable(search_rows) or "search_web" not in names:
+            return ""
+        self._check()
+        began = self.e._clock()
+        self._progress(f"Gathering sources: {sq['q']}")
+        self.e._event(self.tid, "tool", f"search_web x{len(queries)} (parallel)")
+        batches = run_parallel(
+            {str(i): (lambda q=q: search_rows(q, max_results=6)) for i, q in enumerate(queries)},
+            deadline=GATHER_DEADLINE_S,
+        )
+        lists = [[r for r in (batches.get(str(i)) or [])
+                  if isinstance(r, dict) and _usable_url(r.get("url"))]
+                 for i in range(len(queries))]
+        ordered, seen = [], set()
+        for rank in range(max((len(rows) for rows in lists), default=0)):
+            for rows in lists:
+                if rank >= len(rows):
+                    continue
+                row = rows[rank]
+                key = _url_key(str(row.get("url") or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                ordered.append(row)
+
+        evidence: list[str] = []
+        if ordered:
+            lines = [f"{i}. {r.get('title', '')}\n   {r['url']}\n   {(r.get('snippet') or '')[:240]}"
+                     for i, r in enumerate(ordered[:10], 1)]
+            evidence.append(outcome.untrusted("web-search", f"Search results for: {sq['q']}\n"
+                                                              + "\n".join(lines)))
+        picks = ordered[:GATHER_PAGES]
+        pages: dict[str, str] = {}
+        if picks and "fetch_page" in names:
+            self.e._event(self.tid, "tool", f"fetch_page x{len(picks)} (parallel)")
+            pages = run_parallel(
+                {str(p["url"]): (lambda url=str(p["url"]): self.tools.execute(
+                    "fetch_page", {"url": url, "max_chars": GATHER_PAGE_CHARS}))
+                 for p in picks},
+                deadline=GATHER_DEADLINE_S,
+            )
+            for p in picks:
+                text = pages.get(str(p["url"])) or ""
+                if text and not text.startswith("status=failed "):
+                    evidence.append(text)
+        read = sum(1 for text in pages.values() if text and not text.startswith("status=failed "))
+        self._spend(self.e._clock() - began, 0)
+        self._progress(f"Gathered {len(ordered)} sources, read {read} page(s) in full")
+        if not evidence:
+            return ""
+        head = ("[EVIDENCE ALREADY GATHERED FOR THIS QUESTION]\n"
+                f"These searches and {read} full page(s) were already run for you. Read the page "
+                "text first; record findings from it with exact quotes, and use search_web or "
+                "fetch_page only for what is missing or too thin.\n")
+        return head + "\n\n".join(evidence)
+
     # ── model calls ──────────────────────────────────────────────────────────
     def _system(self, phase: str, body: str) -> str:
         base = self.e._system_prompt(self._task(), self.profile, True)
         return f"{base}\n\n[PHASE: {phase}]\n{body.strip()}"
 
-    def _call(self, system: str, turns: list, decls) -> dict:
+    def _call(self, system: str, turns: list, decls, fast: bool = False) -> dict:
         began = self.e._clock()
         try:
+            if fast and self._accepts_tier:
+                return self.ask(system, trim_turns(turns), decls, tier="fast")
             return self.ask(system, trim_turns(turns), decls)
         except NoModel as err:
             self._spend(self.e._clock() - began)
@@ -245,11 +351,13 @@ class ResearchRunner:
                 self.e._finish(self.tid, "failed", error=str(err))
             raise _Stop() from None
 
-    def _soft_call(self, system: str, turns: list) -> dict | None:
+    def _soft_call(self, system: str, turns: list, fast: bool = False) -> dict | None:
         """A model call whose failure costs only itself — used once the report
         exists, so running out of quota during a check never loses the report."""
         began = self.e._clock()
         try:
+            if fast and self._accepts_tier:
+                return self.ask(system, trim_turns(turns), None, tier="fast")
             return self.ask(system, trim_turns(turns), None)
         except NoModel as err:
             self.e._event(self.tid, "state", "verification skipped: " + str(err)[:120])
@@ -260,42 +368,46 @@ class ResearchRunner:
     # ── sources, pages, findings ─────────────────────────────────────────────
     def _sources(self) -> dict:
         from core.tasks.store import read_json
-        data = read_json(self.wd / "sources.json", {})
+        with self._io_lock:
+            data = read_json(self.wd / "sources.json", {})
         return data if isinstance(data, dict) else {}
 
     def _save_sources(self, data: dict) -> None:
         from core.tasks.store import write_json
-        write_json(self.wd / "sources.json", data)
+        with self._io_lock:
+            write_json(self.wd / "sources.json", data)
 
     def _next_n(self, data: dict) -> int:
         return 1 + max([s["n"] for s in data.values() if s.get("n")] or [0])
 
     def _source(self, url: str, title: str = "") -> dict:
-        data = self._sources()
-        key = _url_key(url)
-        entry = data.get(key)
-        if entry is None:
-            entry = {"n": self._next_n(data), "url": url, "title": "", "read": False, "page": ""}
-        if title and not entry.get("title"):
-            entry["title"] = str(title)[:200]
-        data[key] = entry
-        self._save_sources(data)
-        return entry
+        with self._io_lock:
+            data = self._sources()
+            key = _url_key(url)
+            entry = data.get(key)
+            if entry is None:
+                entry = {"n": self._next_n(data), "url": url, "title": "", "read": False, "page": ""}
+            if title and not entry.get("title"):
+                entry["title"] = str(title)[:200]
+            data[key] = entry
+            self._save_sources(data)
+            return entry
 
     def _on_page(self, requested: str, doc: dict) -> None:
         """A page was read in full: keep its text, and give the address it was
         asked for and the address it ended at (after redirects) one number."""
-        name = hashlib.sha1(_url_key(doc["url"]).encode("utf-8")).hexdigest()[:16] + ".txt"
-        (self.wd / "pages" / name).write_text(doc["text"], encoding="utf-8")
-        data = self._sources()
-        keys = {_url_key(requested), _url_key(doc["url"])}
-        known = [data[k] for k in keys if k in data]
-        entry = dict(known[0]) if known else {"n": self._next_n(data), "url": doc["url"],
-                                              "title": "", "read": False, "page": ""}
-        entry.update(read=True, page=name, title=entry.get("title") or doc.get("title") or "")
-        for k in keys:
-            data[k] = entry
-        self._save_sources(data)
+        with self._io_lock:
+            name = hashlib.sha1(_url_key(doc["url"]).encode("utf-8")).hexdigest()[:16] + ".txt"
+            (self.wd / "pages" / name).write_text(doc["text"], encoding="utf-8")
+            data = self._sources()
+            keys = {_url_key(requested), _url_key(doc["url"])}
+            known = [data[k] for k in keys if k in data]
+            entry = dict(known[0]) if known else {"n": self._next_n(data), "url": doc["url"],
+                                                  "title": "", "read": False, "page": ""}
+            entry.update(read=True, page=name, title=entry.get("title") or doc.get("title") or "")
+            for k in keys:
+                data[k] = entry
+            self._save_sources(data)
 
     def _page_text(self, url: str) -> str:
         entry = self._sources().get(_url_key(url))
@@ -319,6 +431,10 @@ class ResearchRunner:
         return out
 
     def _record(self, sid: int, args: dict) -> str:
+        with self._io_lock:
+            return self._record_locked(sid, args)
+
+    def _record_locked(self, sid: int, args: dict) -> str:
         claim = " ".join(str(args.get("claim") or "").split())[:700]
         url = str(args.get("source_url") or "").strip()
         if not claim or not url.startswith(("http://", "https://")):
@@ -388,8 +504,9 @@ class ResearchRunner:
         system = self._system("PLAN", f"""
 Plan the research. Do not answer the question yet.
 Split it into at most {n} sub-questions that together make a complete answer, most
-important first. For each, give 2-4 search queries — in the language the topic is
-best documented in, plus the task's language where that helps.
+important first. For each, give 2-4 specific search queries a researcher would
+type (names, dates, editions, the official page; in the language the topic is
+best documented in, plus the task's language where that helps).
 Return ONLY a JSON object:
 {{"goal": "the question in one sentence",
   "report_language": "the language the task is written in",
@@ -456,28 +573,36 @@ Return ONLY a JSON object:
 
         key = f"sq{sid}"
         turns = self.store.load_turns(self.tid, key)
+        self.e._event(self.tid, "progress", f"Question {sid}: {sq['q']}")
         if not turns:
             others = "\n".join(f"  {s['id']}. {s['q']}" + ("  (done)" if s["status"] == "done" else "")
                                for s in plan["subqs"])
-            turns = [{"role": "user", "text": (
+            opening = (
                 f"[RESEARCH GOAL] {plan['goal']}\n[THE PLAN]\n{others}\n\n"
                 f"[NOW: QUESTION {sid}] {sq['q']}\n"
                 f"Suggested searches: {'; '.join(sq['queries']) or 'your own'}\n"
                 f"Time for this question: about {allot_s / 60:.1f} minutes, {allot_r} rounds."
-                f"{self._updates_block()}")}]
+                f"{self._updates_block()}")
+            evidence = self._gather(sq)
+            if evidence:
+                opening += "\n\n" + evidence
+            turns = [{"role": "user", "text": opening}]
             self.store.save_turns(self.tid, turns, key)
-        self.e._event(self.tid, "progress", f"Question {sid}: {sq['q']}")
 
         system = self._system("INVESTIGATE", f"""
 Investigate ONE question from the plan.
-- Find sources with search_web (several phrasings, other languages where useful), then OPEN
-  the best results with fetch_page before recording anything from them. Prefer primary
-  sources — the study, the official page, the original announcement — and check how recent
-  they are.
-- Record every useful fact with record_finding: the claim, the source_url, and a short quote
-  copied EXACTLY from the page. Record evidence that contradicts, too.
-- The question is done when at least {MIN_SOURCES}-3 independent sources have been read and
-  recorded, or when searching only repeats what you have. Then call subquestion_done.
+- When an [EVIDENCE ALREADY GATHERED FOR THIS QUESTION] block is present below, read those
+  search results and full pages first: record findings straight from where they answer the
+  question. Use search_web (several phrasings, other languages where useful) and fetch_page
+  only for what the gathered evidence does not cover or what needs a better source.
+- Prefer primary sources — the study, the official page, the original announcement — and
+  check how recent they are.
+- Record every useful fact with record_finding: a specific claim, its source_url, and a short
+  quote copied EXACTLY from the page. Record evidence that contradicts, too. Facts worth
+  recording include names, numbers, dates, causes, comparisons and outcomes.
+- You may call several tools in one turn. The question is done when at least {MIN_SOURCES}-3
+  independent sources have been read and recorded, or when searching only repeats what you
+  have; then call subquestion_done with a two-sentence summary and confidence.
 - Only recorded findings reach the report. Do not write the report here.""")
         decls = self.tools.declarations() + [FINDING_DECL, DONE_DECL]
         seen: dict[str, str] = {}
@@ -513,27 +638,60 @@ Investigate ONE question from the plan.
             if reply.get("text"):
                 self._progress(reply["text"])
 
-            results, closed = [], False
-            for call in calls:
+            results: list[dict | None] = [None] * len(calls)
+            closed = False
+            # 1) Findings first, so a subquestion_done in the same turn sees them.
+            for i, call in enumerate(calls):
                 if self.flags["cancel"] or self.flags["halt"]:
                     break
-                name, args = call["name"], call.get("args") or {}
-                if name == "record_finding":
-                    res = self._record(sid, args)
-                elif name == "subquestion_done":
-                    res, closed = self._close(sid, args, wrap, spent_here / max(1.0, allot_s))
-                else:
+                if call["name"] == "record_finding":
+                    results[i] = {"id": call["id"], "name": call["name"],
+                                  "result": self._record(sid, call.get("args") or {})}
+            # 2) Independent read-only tools run together; stateful ones stay sequential.
+            parallel_sigs: dict[int, str] = {}
+            jobs: dict[str, object] = {}
+            if not (self.flags["cancel"] or self.flags["halt"]):
+                for i, call in enumerate(calls):
+                    if results[i] is not None:
+                        continue
+                    name, args = call["name"], call.get("args") or {}
+                    if name == "subquestion_done":
+                        continue
                     sig = name + json.dumps(args, sort_keys=True, ensure_ascii=False)
-                    if sig not in seen:
-                        self.e._event(self.tid, "tool", f"{name} {self.e._arg_hint(args)}")
-                        seen[sig] = self.tools.execute(name, args)
-                    res = seen[sig]
-                results.append({"id": call["id"], "name": name, "result": res})
-            if len(results) < len(calls):
+                    if sig in seen:
+                        results[i] = {"id": call["id"], "name": name, "result": seen[sig]}
+                        continue
+                    self.e._event(self.tid, "tool", f"{name} {self.e._arg_hint(args)}")
+                    if name in PARALLEL_SAFE:
+                        parallel_sigs[i] = sig
+                        jobs[str(i)] = (lambda name=name, args=args:
+                                        self.tools.execute(name, args))
+                    else:
+                        val = self.tools.execute(name, args)
+                        seen[sig] = val
+                        results[i] = {"id": call["id"], "name": name, "result": val}
+                if jobs:
+                    done = run_parallel(jobs)
+                    for i, sig in parallel_sigs.items():
+                        if str(i) in done:
+                            val = done[str(i)]
+                            seen[sig] = val
+                            results[i] = {"id": calls[i]["id"], "name": calls[i]["name"],
+                                          "result": val}
+            # 3) Close last, after every finding and tool has answered.
+            if not (self.flags["cancel"] or self.flags["halt"]):
+                for i, call in enumerate(calls):
+                    if results[i] is not None or call["name"] != "subquestion_done":
+                        continue
+                    res, closed = self._close(sid, call.get("args") or {}, wrap,
+                                              spent_here / max(1.0, allot_s))
+                    results[i] = {"id": call["id"], "name": call["name"], "result": res}
+            answered = [r for r in results if r is not None]
+            if len(answered) < len(calls):
                 turns.pop()
                 self.store.save_turns(self.tid, turns, key)
                 continue
-            turns.append({"role": "tool", "results": results})
+            turns.append({"role": "tool", "results": answered})
             self.store.save_turns(self.tid, turns, key)
             self._mark(sid, rounds=int(self._subq(sid).get("rounds") or 0) + 1)
             self._spend(self.e._clock() - round_began, 1)
@@ -572,6 +730,22 @@ Investigate ONE question from the plan.
         text = "\n".join(lines).strip()
         return text if len(text) <= limit else text[:limit] + "\n[findings list truncated]"
 
+    def _coverage_ok(self) -> tuple[bool, int]:
+        """Whether every sub-question rests on enough verified, independently
+        read sources (and was not closed with low confidence). Returns
+        (covered, number_of_thin_subquestions)."""
+        plan = self._state().get("plan") or {}
+        findings = self._findings()
+        read = {e["n"] for e in self._sources().values() if e.get("read")}
+        thin = 0
+        for sq in plan.get("subqs") or []:
+            sources = {f["n"] for f in findings
+                       if f.get("subq") == sq.get("id") and f.get("n") in read
+                       and f.get("support") in ("exact", "partial")}
+            if len(sources) < MIN_SOURCES or str(sq.get("confidence") or "") == "low":
+                thin += 1
+        return thin == 0, thin
+
     def _review(self) -> None:
         state = self._state()
         cycle = int(state.get("cycle") or 0)
@@ -593,21 +767,29 @@ Return ONLY a JSON object: {{"gaps": [{{"q": "a new, specific question", "querie
         self._spend(self.e._clock() - began, 1)
         gaps = [g for g in ((parse_json(reply.get("text")) or {}).get("gaps") or [])
                 if isinstance(g, dict) and str(g.get("q") or "").strip()][:MAX_GAPS]
-        if not gaps and self._left() > self._budget_s() * 0.5 and not state.get("deepened"):
-            # "Enough" with more than half the budget unspent is usually modesty,
-            # not coverage: the user asked for this much time. Ask once what would
-            # most improve the report before accepting it.
+        covered, thin = self._coverage_ok()
+        exhaustive = int(self._task()["budget"]["minutes"]) >= EXHAUSTIVE_MINUTES
+        need_deepen = ((not covered and cycle == 0) or exhaustive)
+        if (not gaps and need_deepen and not state.get("deepened")
+                and self._left() > self._reserve() + 20):
+            # "Enough" on thin evidence is usually modesty, not coverage — and a
+            # budget of 20+ minutes was asked to be used. Ask once what would most
+            # improve the report before accepting it. With solid coverage and a
+            # normal budget, trust the review and go straight to writing: the old
+            # unconditional pass spent most of a task's wall-clock time chasing
+            # extra questions nobody asked for.
             self._set_state(deepened=True)
             began = self.e._clock()
             reply = self._call(system, [{"role": "user", "text": (
                 f"[GOAL] {plan['goal']}{self._updates_block()}\n\n"
                 f"[FINDINGS]\n{self._digest(self._findings())}\n\n"
-                f"[TIME] About {self._left() / 60:.0f} minutes of the budget left. Before the "
-                f"report is written, name up to {MAX_GAPS} follow-up questions that would most "
-                f"improve it: independent confirmation of claims that rest on one source, evidence "
-                f"that could contradict the findings, recent changes, and what a careful reader "
-                f"would ask next. Return the same JSON; an empty list only if nothing would add "
-                f"value.")}], None)
+                f"[TIME] About {self._left() / 60:.0f} minutes of the budget left"
+                + (f", and {thin} question(s) rest on thin evidence" if thin else "")
+                + f". Before the report is written, name up to {MAX_GAPS} follow-up questions "
+                f"that would most improve it: independent confirmation of claims that rest on "
+                f"one source, evidence that could contradict the findings, recent changes, and "
+                f"what a careful reader would ask next. Return the same JSON; an empty list "
+                f"only if nothing would add value.")}], None)
             self._spend(self.e._clock() - began, 1)
             gaps = [g for g in ((parse_json(reply.get("text")) or {}).get("gaps") or [])
                     if isinstance(g, dict) and str(g.get("q") or "").strip()][:MAX_GAPS]
@@ -646,7 +828,8 @@ Write the research report from the FINDINGS below — and only from them. Write 
 Structure, with Markdown headings:
 - a short summary that answers the question first;
 - the findings, organised by theme rather than by the order they were found;
-- where sources disagree, and what remains uncertain.
+- where sources disagree, and what remains uncertain;
+- when the task compares or chooses between things, a compact Markdown comparison table.
 Cite findings with their numbers in square brackets, like [3] or [3, 5]. Use only numbers from
 the list. A finding marked unverified may be used, with a brief note in {language} that it
 could not be confirmed. Do not add a title, and do not write a list of sources — both are
@@ -669,7 +852,8 @@ that claim more than any finding says (a number, a date, a comparison no finding
 list a statement just because its finding is marked unverified when the report already says so.
 Return ONLY JSON: {"unsupported": [{"statement": "...", "why": "..."}]} — an empty list when
 the report stays within its findings."""),
-                [{"role": "user", "text": f"[REPORT]\n{body}\n\n[FINDINGS]\n{self._digest(findings, renumber)}"}])
+                [{"role": "user", "text": f"[REPORT]\n{body}\n\n[FINDINGS]\n{self._digest(findings, renumber)}"}],
+                fast=True)
             problems = [p for p in ((parse_json((check or {}).get("text")) or {}).get("unsupported") or [])
                         if isinstance(p, dict) and p.get("statement")][:8]
             if problems:

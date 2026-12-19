@@ -137,16 +137,24 @@ def _ask_provider(model: str, system: str, turns: list, decls) -> dict:
                       for i, c in enumerate(calls or [])]}
 
 
-def ask(system: str, turns: list, decls: list | None) -> dict:
-    """One model turn: {"text": str, "calls": [...]}. Raises NoModel."""
+def ask(system: str, turns: list, decls: list | None, tier: str = "smart") -> dict:
+    """One model turn: {"text": str, "calls": [...]}. Raises NoModel.
+
+    `tier="fast"` puts the fast Gemini rungs first (then the smart ones, so a
+    quota-exhausted light model never costs the call); tool-calling still uses
+    the REST ladder rather than the Live rung."""
     from core import gemini
     from core.action_loader import strip_meta
 
     decls = strip_meta(decls) if decls else None
     rungs: list = []
     if gemini.api_key():
-        ladder = [m for m in gemini._LADDERS[gemini.SMART]
-                  if m != gemini.LIVE and not m.startswith(gemini.PROVIDER_PREFIX)]
+        order = [gemini.FAST, gemini.SMART] if str(tier).lower() == "fast" else [gemini.SMART]
+        ladder = []
+        for name in order:
+            ladder += [m for m in gemini._LADDERS[name]
+                       if m != gemini.LIVE and not m.startswith(gemini.PROVIDER_PREFIX)
+                       and m not in ladder]
         rungs = gemini.usable_rungs(ladder)
     provider = list(gemini._provider_rungs(gemini.SMART))
     rungs = (provider + rungs) if (provider and gemini._provider_first()) else (rungs + provider)

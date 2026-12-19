@@ -29,7 +29,7 @@ import re
 import socket
 import tempfile
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 from core import outcome
 
@@ -116,11 +116,52 @@ def _text_from_pdf(data: bytes) -> str:
             pass
 
 
+def _wiki_api_document(url: str) -> dict | None:
+    """Read a Wikipedia article through the API instead of its HTML page.
+
+    Wikipedia rate-limits generic browser User-Agents for non-browser clients
+    on the article endpoint (HTTP 429), while the API answers a descriptive
+    agent with the complete plain-text extract in well under a second."""
+    parts = urlparse(url)
+    host = (parts.hostname or "").lower()
+    if not host.endswith(".wikipedia.org") or not parts.path.startswith("/wiki/"):
+        return None
+    title = unquote(parts.path[len("/wiki/"):]).replace("_", " ").strip()
+    if not title:
+        return None
+    try:
+        import requests
+
+        resp = requests.get(
+            f"https://{host}/w/api.php",
+            params={"action": "query", "prop": "extracts", "explaintext": "1",
+                    "redirects": "1", "titles": title, "format": "json"},
+            headers={"User-Agent": "JARVIS-PersonalAssistant/1.0 (local desktop assistant)"},
+            timeout=6,
+        )
+        resp.raise_for_status()
+        pages = (resp.json().get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            if not isinstance(page, dict) or page.get("missing") is not None:
+                continue
+            text = str(page.get("extract") or "").strip()
+            if text:
+                final = str(page.get("title") or title)
+                return {"url": f"https://{host}/wiki/" + quote(final.replace(" ", "_")),
+                        "title": final, "text": text}
+    except Exception:
+        return None
+    return None
+
+
 def fetch_document(url: str) -> dict:
     """{"url": final address, "title", "text"}. Raises Refused or FetchError."""
     import requests
 
     current = check_url(url)
+    wiki = _wiki_api_document(current)
+    if wiki is not None:
+        return wiki
     resp = None
     try:
         for _ in range(_MAX_REDIRECTS + 1):

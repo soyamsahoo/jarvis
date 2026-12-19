@@ -118,13 +118,13 @@ It's not just an assistant — it's an extension of your digital life.
 | 🧠 Persistent Memory | Deeply remembers projects, preferences, and personal context across sessions |
 | ⌨️ Hybrid Input | Seamlessly switch between keyboard typing and voice commands |
 | 🌅 Opening Briefing | Greets you, reads the time, recaps last time, and fetches the news — a routine now: pick its topic, add to it, or give it a time |
-| 🔔 Check-ins | Time-aware, context-aware check-ins after a quiet spell — what they may be about is a list you can change |
+| 🔔 Check-ins | Time-aware, context-aware check-ins after a quiet spell — they see what is on screen, idle time and running background tasks (as wrapped data), and what they may be about is a list you can change |
 | 🗓️ Session Memory | Summarises each conversation and mentions it naturally next morning — consumed after use, never repeats |
 | 👁️‍🗨️ Background Monitoring | User-configured topic watching — checks for new headlines once a day and alerts naturally |
 | 📊 Hardware Monitoring | Continuous CPU, RAM, GPU and temperature telemetry with localized voice alerts |
 | 🌤️ Weather Report | Live weather data for your city, personalized from memory |
 | 🗺️ Dynamic Content Panel | Scrollable display layer beneath the HUD that renders web results, news, and search data |
-| 🔍 Multi-Mode Web Search | `news` / `research` / `price` / `compare` / `search` — Gemini Grounded first, DDG fallback |
+| 🔍 Multi-Mode Web Search | `news` / `research` / `price` / `compare` / `search` — Gemini Grounded first, DDG fallback, Wikipedia last |
 | ⏰ Smart Reminders | OS-native scheduled notifications (Windows Task Scheduler / macOS LaunchAgent / Linux systemd) — and said aloud at that moment while the assistant is running |
 | 📂 File Processor | Read, summarize, and answer questions about local files |
 | 🌐 Browser Control | Open URLs, navigate tabs, and interact with the browser by voice |
@@ -198,6 +198,20 @@ Verification only flags contradictions and claims that go further than the sourc
 in the report's own language. A quota running out during verification never costs
 the report. Measured on a four-minute budget: seven sources, all seven read in
 full, no finding resting on a snippet.
+
+Research no longer spends its budget waiting on one search or page at a time.
+The plan's searches run concurrently, the best pages are read in parallel before
+the first investigation turn, duplicate queries and page reads are cached for the
+task, and several read-only tool calls in one model turn execute together.
+Wikipedia runs beside DDG and articles are read through the MediaWiki API, since
+the HTML endpoint rate-limits non-browser clients (HTTP 429); the API returned
+the full plain-text extract in under a second. Routine report verification uses
+the fast model rung, and a question with enough independently read sources goes
+straight to writing instead of being forced through an extra deepening pass
+(large 20+ minute budgets still get the extra pass). Measured probe on this
+machine: three parallel searches finished in 4.3s and four parallel page reads
+in 4.8s. Check-ins and heartbeats now also receive the foreground observation
+and active background tasks, wrapped as untrusted data.
 
 ### 🗓️ Routines
 

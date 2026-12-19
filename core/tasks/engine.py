@@ -42,6 +42,7 @@ from pathlib import Path
 from core.tasks import agents as agent_profiles
 from core.tasks.brain import NoModel
 from core.tasks.store import TaskStore, new_id
+from core.tasks.tools import PARALLEL_SAFE, run_parallel
 
 ACTIVE = ("queued", "scheduled", "running", "waiting_quota")
 MAX_ATTEMPTS = 3
@@ -54,6 +55,8 @@ _WORKER_RULES = """
 [HOW YOU WORK]
 - Nobody is waiting on each step. Use your tools until the task is actually done,
   then write the final result as your last message, with no tool call in it.
+- Call several independent tools in one turn (for example several searches or page
+  reads) — they run together — instead of one per turn.
 - Alongside a tool call you may write ONE short progress line, twelve words at
   most, when something meaningful changed. Write it in the language of the task.
 - Do not ask the user questions. Make the reasonable assumption, state it in the
@@ -409,24 +412,43 @@ class TaskEngine:
             if reply.get("text"):
                 self._event(tid, "progress", reply["text"])
                 self._notify("progress", tid, reply["text"])
-            results = []
-            for call in calls:
+            results: list[dict | None] = [None] * len(calls)
+            parallel_sigs: dict[int, str] = {}
+            jobs: dict[str, object] = {}
+            for i, call in enumerate(calls):
                 if flags["cancel"] or flags["halt"]:
                     break
-                sig = call["name"] + json.dumps(call.get("args") or {}, sort_keys=True, ensure_ascii=False)
+                name, args = call["name"], call.get("args") or {}
+                sig = name + json.dumps(args, sort_keys=True, ensure_ascii=False)
                 # The same call twice means the result was not taken in. Running it
                 # again costs quota and, for anything that acts, does it twice.
-                if sig not in seen:
-                    self._event(tid, "tool", f"{call['name']} {self._arg_hint(call.get('args'))}")
-                    seen[sig] = tools.execute(call["name"], call.get("args") or {})
-                results.append({"id": call["id"], "name": call["name"], "result": seen[sig]})
-            if len(results) < len(calls):
+                if sig in seen:
+                    results[i] = {"id": call["id"], "name": name, "result": seen[sig]}
+                    continue
+                self._event(tid, "tool", f"{name} {self._arg_hint(args)}")
+                if name in PARALLEL_SAFE:
+                    parallel_sigs[i] = sig
+                    jobs[str(i)] = (lambda name=name, args=args: tools.execute(name, args))
+                else:
+                    val = tools.execute(name, args)
+                    seen[sig] = val
+                    results[i] = {"id": call["id"], "name": name, "result": val}
+            if jobs and not (flags["cancel"] or flags["halt"]):
+                done = run_parallel(jobs)
+                for i, sig in parallel_sigs.items():
+                    if str(i) in done:
+                        val = done[str(i)]
+                        seen[sig] = val
+                        results[i] = {"id": calls[i]["id"], "name": calls[i]["name"],
+                                      "result": val}
+            answered = [r for r in results if r is not None]
+            if len(answered) < len(calls):
                 # Stopped mid-round: drop the unanswered model turn rather than
                 # checkpoint a call with no result, which the next request would reject.
                 turns.pop()
                 self.store.save_turns(tid, turns)
                 continue
-            turns.append({"role": "tool", "results": results})
+            turns.append({"role": "tool", "results": answered})
             rounds += 1
             used_s += self._clock() - round_began
             self.store.save_turns(tid, turns)

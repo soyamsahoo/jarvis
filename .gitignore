@@ -24,6 +24,10 @@ memory/soul.md
 memory/HEARTBEAT.md
 memory/routines.json
 memory/heartbeat.json
+memory/digests/
+memory/*.db-shm
+memory/*.db-wal
+memory/*.db-journal
 reports/
 
 # Python build noise

@@ -22,15 +22,51 @@ THE RULES
 """
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
 from core import outcome
 
 _WEB = {"web_search", "search_web", "fetch_page"}
+# Read-only web/memory calls safe to run together when a model asks for several
+# in one turn. Anything that writes or acts stays sequential.
+PARALLEL_SAFE = frozenset({"search_web", "fetch_page", "web_search", "recall_memory"})
 KNOWN = ("search_web", "web_search", "fetch_page", "notes", "write_file", "file_processor",
          "recall_memory")
 _MAX_WRITE = 2_000_000
+
+
+def run_parallel(jobs: dict, deadline: float | None = None) -> dict:
+    """Run independent zero-argument callables on daemon threads.
+
+    `jobs` maps a key to a callable. Returns the results that finished, keyed
+    the same way; with `deadline` (seconds) stragglers are left behind rather
+    than holding the round hostage. An exception becomes an outcome line for
+    that key instead of aborting the batch."""
+    results: dict = {}
+    lock = threading.Lock()
+
+    def _run(key, fn):
+        try:
+            value = fn()
+        except Exception as e:
+            value = outcome.failed(str(key).split(":")[0], f"{type(e).__name__}: {e}")
+        with lock:
+            results[key] = value
+
+    threads = [threading.Thread(target=_run, args=(k, fn), daemon=True)
+               for k, fn in jobs.items()]
+    for th in threads:
+        th.start()
+    end = None if deadline is None else time.monotonic() + float(deadline)
+    for th in threads:
+        if end is None:
+            th.join()
+        else:
+            th.join(max(0.0, end - time.monotonic()))
+    with lock:
+        return dict(results)
 
 _DECLS = {
     "search_web": {
@@ -109,6 +145,9 @@ class TaskTools:
         # Called with (requested_url, document) for every page read in full —
         # the research runner keeps the text to check quotes against.
         self.on_page = None
+        self._cache_lock = threading.Lock()
+        self._search_cache: dict[tuple, list[dict]] = {}
+        self._doc_cache: dict[str, dict] = {}
 
     @property
     def has_web(self) -> bool:
@@ -180,10 +219,17 @@ class TaskTools:
         from core.tasks import web
 
         url = str(args.get("url") or "").strip()
-        try:
-            doc = web.fetch_document(url)
-        except (web.Refused, web.FetchError) as e:
-            return outcome.failed("fetch_page", str(e), url=url)
+        with self._cache_lock:
+            doc = self._doc_cache.get(url)
+        if doc is None:
+            try:
+                doc = web.fetch_document(url)
+            except (web.Refused, web.FetchError) as e:
+                return outcome.failed("fetch_page", str(e), url=url)
+            with self._cache_lock:
+                if len(self._doc_cache) >= 48:
+                    self._doc_cache.pop(next(iter(self._doc_cache)), None)
+                self._doc_cache[url] = doc
         if self.on_page is not None:
             try:
                 self.on_page(url, doc)
@@ -191,9 +237,48 @@ class TaskTools:
                 self._log(f"[Tasks] page hook failed: {e}")
         return web.format_page(doc, args.get("max_chars") or 15_000)
 
-    def _search(self, args: dict) -> str:
-        from actions.web_search import _ddg_news, _ddg_search
+    def search_rows(self, query: str, max_results: int = 8, news: bool = False) -> list[dict]:
+        """Search results as structured rows, cached per task.
 
+        DuckDuckGo supplies current pages; Wikipedia runs beside it for general
+        topics. Duplicate queries (a review gap, a re-run) cost nothing."""
+        query = " ".join(str(query or "").split())
+        if not query:
+            return []
+        try:
+            n = max(3, min(15, int(max_results or 8)))
+        except (TypeError, ValueError):
+            n = 8
+        key = (query, bool(news), n)
+        with self._cache_lock:
+            if key in self._search_cache:
+                return [dict(r) for r in self._search_cache[key]]
+        from actions.web_search import _ddg_news, _ddg_search, _wiki_search
+
+        if news:
+            rows = [r for r in (_ddg_news(query, max_results=n) or []) if isinstance(r, dict)]
+        else:
+            found = run_parallel({
+                "ddg": lambda: _ddg_search(query, max_results=n),
+                "wiki": lambda: _wiki_search(query, max_results=min(3, n)),
+            }, deadline=15.0)
+            rows = [r for r in (found.get("ddg") or []) if isinstance(r, dict)]
+            seen = {str(r.get("url") or "").rstrip("/").lower() for r in rows}
+            for r in (found.get("wiki") or []):
+                if not isinstance(r, dict):
+                    continue
+                url = str(r.get("url") or "").rstrip("/").lower()
+                if url and url not in seen:
+                    rows.append(r)
+                    seen.add(url)
+        rows = [r for r in rows if r.get("url")][:n]
+        with self._cache_lock:
+            if len(self._search_cache) >= 64:
+                self._search_cache.pop(next(iter(self._search_cache)), None)
+            self._search_cache[key] = [dict(r) for r in rows]
+        return rows
+
+    def _search(self, args: dict) -> str:
         query = " ".join(str(args.get("query") or "").split())
         if not query:
             return outcome.failed("search_web", "search needs a query")
@@ -201,8 +286,7 @@ class TaskTools:
             n = max(3, min(15, int(args.get("max_results") or 8)))
         except (TypeError, ValueError):
             n = 8
-        rows = _ddg_news(query, max_results=n) if args.get("news") else _ddg_search(query, max_results=n)
-        rows = [r for r in rows or [] if r.get("url")]
+        rows = self.search_rows(query, n, bool(args.get("news")))
         if not rows:
             return outcome.failed("search_web", "no results — try other words or another language",
                                   query=query)

@@ -1210,6 +1210,29 @@ class JarvisLive:
             raise ValueError(f"unknown built-in routine '{name}'")
         asyncio.run_coroutine_threadsafe(coro, loop)
 
+    def _proactive_context(self) -> tuple[str, list[str]]:
+        """Foreground observation and active background tasks for a check-in.
+
+        Runs off the event loop via asyncio.to_thread; never raises."""
+        situation = ""
+        tasks: list[str] = []
+        try:
+            situation = awareness.describe(include_recent=True, recent_limit=4)
+        except Exception:
+            pass
+        try:
+            from core.tasks import desktop as _tasks_desktop
+            eng = _tasks_desktop.engine()
+            if eng is not None:
+                for t in eng.list(limit=6):
+                    if t.get("status") in ("queued", "scheduled", "running", "waiting_quota"):
+                        used = float((t.get("used") or {}).get("seconds") or 0.0) / 60.0
+                        tasks.append(f"{t.get('title') or 'task'} — {t.get('status')} "
+                                     f"({used:.1f} min)")
+        except Exception:
+            pass
+        return situation, tasks
+
     async def _routine_checkin(self, options: dict) -> None:
         """The proactive check-in, when the routine says the moment has come."""
         if not self.session:
@@ -1218,12 +1241,15 @@ class JarvisLive:
         try:
             memory       = await asyncio.to_thread(load_memory)
             monitors     = await asyncio.to_thread(list_monitors)
+            situation, active_tasks = await asyncio.to_thread(self._proactive_context)
             recent_turns = self._session_log[-8:] if self._session_log else []
             prompt = self._proactive.build_prompt(
                 memory       = memory,
                 monitors     = monitors or None,
                 recent_turns = recent_turns or None,
                 focuses      = [str(f) for f in (options.get("focuses") or []) if str(f).strip()] or None,
+                situation    = situation,
+                active_tasks = active_tasks or None,
             )
             await self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": prompt}]},
@@ -2911,11 +2937,14 @@ class JarvisLive:
             try:
                 memory       = await asyncio.to_thread(load_memory)
                 monitors     = await asyncio.to_thread(list_monitors)
+                situation, active_tasks = await asyncio.to_thread(self._proactive_context)
                 recent_turns = self._session_log[-8:] if self._session_log else []
                 prompt = self._proactive.build_prompt(
                     memory       = memory,
                     monitors     = monitors or None,
                     recent_turns = recent_turns or None,
+                    situation    = situation,
+                    active_tasks = active_tasks or None,
                 )
                 await self.session.send_client_content(
                     turns={"role": "user", "parts": [{"text": prompt}]},
