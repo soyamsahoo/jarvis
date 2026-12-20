@@ -561,7 +561,33 @@ project as evaluated; these are the deltas, not a retroactive rewrite of them.
   escaping, episode session filtering, evidence grounding, caps, duplicate and
   failure isolation, and the pipeline per-turn hook. Full suite: 931 tests, OK
   (skipped=2).
-- **Tests** — 931 stdlib `unittest` cases covering audit, watches, memory,
+- **Verified thinking — plan, check, revise** — `core/thinking.py` adds a
+  bounded, failure-isolated thinking loop for non-trivial turns. A deterministic
+  gate (`assess`) leaves simple chat, greetings and short commands untouched
+  with zero model calls; analysis, comparison, explanation, debugging,
+  calculation, multi-step and multi-question requests get one SMART-tier plan
+  (`goal`, up to 4 steps, 3 pitfalls, 3 checks) wrapped as untrusted data, a
+  deterministic marker check plus one FAST-tier check of the draft against the
+  request, plan and tool evidence, and — only when concrete issues are flagged
+  — one SMART-tier revision. Style, tone and length are never flagged, and
+  general knowledge does not need tool evidence; every failure fails open to
+  the original draft, with leaked internal markers always redacted or replaced
+  by a safe fallback before speech. `providers/engine_pipeline.py` gains
+  optional `turn_think`/`turn_verify` hooks: direct text turns
+  (`user_text=True`) and voice turns build the brief and plan off the event
+  loop, non-trivial final answers are buffered until verified (tool-call
+  acknowledgements still stream before the tool runs), and tool results
+  accumulate as evidence for that turn only; concurrent text turns keep their
+  own query/plan through followup promotion, and system injections clear the
+  previous plan. `main.py` wires the hooks and routes typed, phone-dashboard
+  and Telegram text through `_deliver_user_text`, which for Gemini Live
+  attaches the plan to that turn's content; `core/prompt.txt` gains a
+  `[DELIBERATION]` protocol and marker notes for voice turns Live cannot
+  intercept. New `tests/test_thinking.py` covers the gate, planning, prompts
+  and bounds, check/revision flow, marker redaction, fail-open paths and
+  pipeline buffering/evidence/concurrency. Full suite: 972 tests, OK
+  (skipped=2).
+- **Tests** — 972 stdlib `unittest` cases covering audit, watches, memory,
   dashboard code status/cancel endpoints and controls, terminal command runner
   approval gate/shells/timeout/audit, self-model catalog/report/prompt block,
   `/self` command and Telegram hook, `self_status` tool, continuous screen
@@ -653,7 +679,13 @@ project as evaluated; these are the deltas, not a retroactive rewrite of them.
   untrusted wrapping and marker escaping, episode session filtering, evidence
   grounding against the user's words, capture caps/dedupe/supersession,
   extraction failure isolation, tool-turn merging, and the pipeline per-turn
-  brief hook including failure clearing). No CI yet.
+  brief hook including failure clearing), and the verified-thinking slice
+  (deterministic trivial/non-trivial gate, plan normalisation/aliases/bounds,
+  untrusted wrapping and marker escaping, SMART/FAST tier routing, check
+  normalisation/dedupe/clamping, quote and fence stripping, marker leak
+  refusal and redaction, safe fallback, fail-open planner/check/revision
+  outages, and pipeline streaming vs buffered verification, tool evidence
+  accumulation, concurrent turn isolation and injection clearing). No CI yet.
 
 **Still true:** there is no policy engine, sandbox, continuous screen-pixel
 understanding (the awareness layer reads the foreground title and idle clock,

@@ -75,6 +75,7 @@ from core import awareness
 # system_status).
 from core import outcome
 from core import cognition
+from core import thinking
 from core.action_loader import strip_meta
 from actions.screen_processor  import _capture_camera, _capture_screen
 from actions.system_monitor    import SystemMonitor, get_system_status
@@ -1230,6 +1231,42 @@ class JarvisLive:
         except Exception as e:
             print(f"[Cognition] context update skipped: {e}")
 
+    async def _deliver_user_text(self, text: str) -> None:
+        """Deliver a typed, phone-dashboard or Telegram user request.
+
+        Both engines receive it as a real user turn. The pipeline builds its
+        own brief and plan and verifies the final answer; Gemini Live cannot
+        intercept voice generation, but a text request is known before it is
+        sent, so its thinking plan is attached to this turn's content.
+        """
+        session = getattr(self, "session", None)
+        payload = str(text or "").strip()
+        if session is None or not payload:
+            return
+        lock = getattr(self, "_text_turn_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._text_turn_lock = lock
+        async with lock:
+            if session is getattr(self, "_engine", None):
+                await session.send_client_content(
+                    turns={"role": "user", "parts": [{"text": payload}]},
+                    turn_complete=True, user_text=True)
+                return
+            try:
+                plan = await asyncio.to_thread(
+                    thinking.prepare_turn, payload,
+                    context=str(getattr(self, "_cognition_brief", "") or ""))
+                block = (str((plan or {}).get("block") or "")
+                         if isinstance(plan, dict) else str(plan or ""))
+                if block:
+                    payload = thinking.attach_block(payload, block)
+            except Exception as e:
+                print(f"[Thinking] live plan skipped: {e}")
+            await session.send_client_content(
+                turns={"role": "user", "parts": [{"text": payload}]},
+                turn_complete=True)
+
     def _on_consolidated(self, result: dict) -> None:
         """Called on the consolidation thread after an overnight run."""
         try:
@@ -1705,11 +1742,7 @@ class JarvisLive:
                 return
             text = cmd[1]
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
-            ),
-            self._loop
+            self._deliver_user_text(text), self._loop
         )
 
     def _tail_active(self) -> bool:
@@ -3203,10 +3236,7 @@ class JarvisLive:
                     # has no desktop WAKE button - so it wakes JARVIS if asleep.
                     if self._wake_enabled and not self._awake:
                         self.wake(reason="remote command")
-                    await self.session.send_client_content(
-                        turns={"role": "user", "parts": [{"text": payload}]},
-                        turn_complete=True,
-                    )
+                    await self._deliver_user_text(payload)
                     self.ui.write_log(f"[Web]: {text}")
                 else:
                     print(f"[Dashboard] Dropped command (no session): {text}")
@@ -3291,10 +3321,7 @@ class JarvisLive:
                         self.wake(reason="telegram command")
                     tg.mark_turn(chat_id)
                     try:
-                        await self.session.send_client_content(
-                            turns={"role": "user", "parts": [{"text": text}]},
-                            turn_complete=True,
-                        )
+                        await self._deliver_user_text(text)
                         self.ui.write_log(f"[Telegram]: {display[:400]}")
                     except Exception:
                         tg.cancel_turn()
@@ -3435,6 +3462,15 @@ class JarvisLive:
         engine.turn_brief = (
             lambda text: cognition.build_brief(
                 text, assistant_name=getattr(self, "_asst_name", "JARVIS")))
+        # Verified thinking: a deterministic gate keeps simple chat streaming,
+        # while a non-trivial turn gets a SMART plan, a FAST check of the draft
+        # against request/plan/tool evidence and one SMART revision if needed.
+        engine.turn_think = (
+            lambda text, context="": thinking.prepare_turn(text, context=context))
+        engine.turn_verify = (
+            lambda query, draft, plan_text="", evidence="":
+            thinking.verify_answer(query, draft, plan_text=plan_text,
+                                   evidence=evidence))
         self._engine = engine
         try:
             yield engine

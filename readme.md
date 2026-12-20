@@ -39,6 +39,15 @@ only durable facts, decisions, preferences and commitments whose evidence quote
 appears in your own words — trivial chatter skips the call, and a failed capture
 never costs the conversation.
 
+Harder questions get a second look before they are spoken. A deterministic gate
+leaves greetings and short commands on the fast streaming path with no extra
+model call; analysis, comparisons, explanations, planning, debugging,
+calculation and multi-step requests get a short internal plan, a fast check of
+the drafted answer against the request, plan and tool results, and one rework
+when the check finds a concrete problem. Simple and complex turns alike are
+bounded, wrapped as untrusted data, and fail open — a planner or verifier outage
+keeps the original answer, and leaked internal markers are always stripped.
+
 ---
 
 ## 📦 Mark LVI, in short
@@ -973,6 +982,8 @@ Mark LVII/
 │   │   └── desktop.py        # Built-in routines and the migration from old settings
 │   ├── outcome.py            # What a tool tells the model: done / unverified / failed /
 │   │                         #   ask / started, plus the untrusted-content wrapper
+│   ├── cognition.py          # Per-turn cognition brief before, grounded capture after
+│   ├── thinking.py           # Verified thinking for non-trivial turns: plan, check, revise
 │   ├── appidentity.py        # Which applications are running, which one the user named,
 │   │                         #   and which processes are the assistant's own (never a target)
 │   ├── lazyimport.py         # Heavy third-party imports paid only if they are used

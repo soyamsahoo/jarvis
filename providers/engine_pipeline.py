@@ -169,6 +169,18 @@ class PipelineEngine:
         # default so every existing caller sees exactly the old prompt bytes.
         self.turn_brief = None
         self._turn_brief = ""
+        self._turn_block = ""
+        # Optional verified-thinking hooks (set by main.py to core.thinking).
+        # `turn_think(text, context=brief)` returns a dict with `nontrivial`
+        # and `block` (or a block string). Non-trivial turns buffer their final
+        # answer, let `turn_verify(query, draft, plan_text=..., evidence=...)`
+        # check it, and speak only the verified result. None by default: every
+        # existing caller keeps the plain streaming path.
+        self.turn_think = None
+        self.turn_verify = None
+        self._turn: dict = self._blank_turn()
+        self._active_turn: Optional[dict] = None
+        self._turn_lock = asyncio.Lock()
         self._vad_floor = _VAD_ABSOLUTE_MIN
         self._vad_speech_ms = 0.0
         self._vad_quiet_ms = 0.0
@@ -225,10 +237,67 @@ class PipelineEngine:
         return out
 
     # ── history ──────────────────────────────────────────────────────────────
-    def _messages(self) -> list[dict]:
+    @staticmethod
+    def _blank_turn() -> dict:
+        return {"query": "", "brief": "", "block": "", "nontrivial": False,
+                "evidence": []}
+
+    @staticmethod
+    def _thinking_parts(thought) -> dict:
+        """Normalise a turn_think reply into {'nontrivial', 'block'}."""
+        if isinstance(thought, str):
+            block = thought.strip()[:2000]
+            return {"nontrivial": bool(block), "block": block}
+        if isinstance(thought, dict):
+            block = str(thought.get("block") or "").strip()[:2000]
+            return {"nontrivial": bool(thought.get("nontrivial")) or bool(block),
+                    "block": block}
+        return {"nontrivial": False, "block": ""}
+
+    def _install_turn(self, ctx: dict) -> None:
+        self._turn = ctx
+        self._turn_brief = str(ctx.get("brief") or "")
+        self._turn_block = str(ctx.get("block") or "")
+
+    def _clear_turn(self) -> None:
+        """A system injection starts its own turn: clear the user turn's plan."""
+        self._install_turn(self._blank_turn())
+
+    async def _prepare_turn(self, text: str) -> dict:
+        """Build this turn's cognition brief and thinking plan off the loop.
+
+        The lock keeps concurrent text sends (GUI, phone, Telegram) in arrival
+        order while a slow planner call is in flight.
+        """
+        async with self._turn_lock:
+            ctx = self._blank_turn()
+            ctx["query"] = str(text or "").strip()
+            if callable(self.turn_brief):
+                try:
+                    brief = await asyncio.to_thread(self.turn_brief, text)
+                    ctx["brief"] = str(brief or "").strip()[:2000]
+                except Exception:
+                    ctx["brief"] = ""
+            if callable(self.turn_think):
+                try:
+                    thought = await asyncio.to_thread(
+                        self.turn_think, text, context=ctx["brief"])
+                except Exception:
+                    thought = None
+                ctx.update(self._thinking_parts(thought))
+            return ctx
+
+    def _messages(self, turn: Optional[dict] = None) -> list[dict]:
         system = self._system
-        if self._turn_brief:
-            system = (system + "\n\n" + self._turn_brief).strip()
+        if turn is None:
+            brief = self._turn_brief
+            block = self._turn_block
+        else:
+            brief = str(turn.get("brief") or "")
+            block = str(turn.get("block") or "")
+        extra = "\n\n".join(x for x in (brief, block) if x)
+        if extra:
+            system = (system + "\n\n" + extra).strip()
         msgs = [{"role": "system", "content": system}] if system else []
         return msgs + self._trimmed()
 
@@ -318,14 +387,26 @@ class PipelineEngine:
         self._vad_quiet_ms = 0.0
         self._vad_started = False
 
-    async def send_client_content(self, *, turns, turn_complete: bool = True) -> None:
-        """A user turn: text, an image, or both. Starts a generation."""
+    async def send_client_content(self, *, turns, turn_complete: bool = True,
+                                  user_text: bool = False,
+                                  prepared: bool = False) -> None:
+        """A user turn: text, an image, or both. Starts a generation.
+
+        `user_text` marks a real user request (typed, phone, Telegram) so the
+        engine builds its brief and thinking plan before answering. `prepared`
+        is internal, for `flush_microphone`, which has already done that.
+        Any other content is a system injection and gets a clean turn.
+        """
         if self._closed:
             return
         parts = (turns or {}).get("parts") if isinstance(turns, dict) else None
         content = self._to_content(parts or [])
         if content in ("", []):
             return
+        if user_text:
+            self._install_turn(await self._prepare_turn(_text_of(content)))
+        elif not prepared:
+            self._clear_turn()
 
         # NOT emitted as "what the user said" — see `heard_speech`.
         #
@@ -366,17 +447,24 @@ class PipelineEngine:
             sig = getattr(self, "_pending_sigs", {}).pop(call_id, "")
             if sig:
                 self._done_calls[sig] = _stringify(payload)
+            result_text = _stringify(payload)
             self._history.append({
                 "role": "tool",
                 "tool_call_id": call_id or name,
                 "name": name,
-                "content": _stringify(payload),
+                "content": result_text,
             })
+            ctx = self._active_turn or self._turn
+            if isinstance(ctx, dict):
+                evidence = ctx.setdefault("evidence", [])
+                if isinstance(evidence, list) and len(evidence) < 12:
+                    evidence.append(_clip_text(
+                        f"{name or 'tool'}: {result_text}", 1500))
             self._awaiting.pop(call_id, None)
 
         # Only ask the model again once every call it made has an answer.
         if not self._awaiting:
-            self._start_generation()
+            self._start_generation(self._active_turn or self._turn)
 
     async def receive(self) -> AsyncIterator[Msg]:
         while True:
@@ -439,16 +527,22 @@ class PipelineEngine:
         if self._gen and not self._gen.done():
             self._followup = True
             return
-        self._gen = asyncio.create_task(self._generate())
+        ctx = self._turn
+        self._active_turn = ctx
+        self._gen = asyncio.create_task(self._generate(ctx))
 
-    def _start_generation(self) -> None:
+    def _start_generation(self, turn: Optional[dict] = None) -> None:
         """Generate now, replacing anything running. Only used where the
         conversation genuinely moved on — a tool result completing the turn."""
         if self._gen and not self._gen.done():
             self._gen.cancel()
-        self._gen = asyncio.create_task(self._generate())
+        ctx = turn if isinstance(turn, dict) else (self._active_turn or self._turn)
+        self._active_turn = ctx
+        self._gen = asyncio.create_task(self._generate(ctx))
 
-    async def _generate(self) -> None:
+    async def _generate(self, turn: Optional[dict] = None) -> None:
+        turn = turn if isinstance(turn, dict) else (self._active_turn or self._turn)
+        buffered = bool(turn.get("nontrivial"))
         said: list[str] = []
         calls: list[FunctionCall] = []
         t0 = time.monotonic()
@@ -456,31 +550,35 @@ class PipelineEngine:
         thinking = _ReasoningFilter()
         pending = ""            # visible text not yet a whole sentence
         try:
-            async for ev in self._llm.chat(self._messages(), self._tools):
+            async for ev in self._llm.chat(self._messages(turn), self._tools):
                 if ev.get("text"):
                     visible = thinking.feed(ev["text"])
                     if visible and first_word is None:
                         first_word = time.monotonic() - t0
                     pending += visible
-                    # Emit and speak a SENTENCE at a time — never a fragment.
-                    #
-                    # main.py joins transcript pieces with a space, because
-                    # Gemini Live sends whole phrases. A chat API sends tokens,
-                    # so emitting them as they arrive produced
-                    # "Hel lo ! How c an I assis t y ou today?" in the activity
-                    # log. Sentences join back together correctly, and they are
-                    # also the unit the voice synthesises, so speech now starts
-                    # at the first full stop instead of at the end of the reply.
-                    ready, pending = _take_sentences(pending)
-                    for sentence in ready:
-                        said.append(sentence)
-                        await self._emit(Msg.said(sentence))
-                        await self._speak(sentence)
+                    if not buffered:
+                        # Emit and speak a SENTENCE at a time — never a fragment.
+                        #
+                        # main.py joins transcript pieces with a space, because
+                        # Gemini Live sends whole phrases. A chat API sends tokens,
+                        # so emitting them as they arrive produced
+                        # "Hel lo ! How c an I assis t y ou today?" in the activity
+                        # log. Sentences join back together correctly, and they are
+                        # also the unit the voice synthesises, so speech now starts
+                        # at the first full stop instead of at the end of the reply.
+                        #
+                        # A non-trivial turn buffers the whole answer instead:
+                        # it is checked before a single sentence is spoken.
+                        ready, pending = _take_sentences(pending)
+                        for sentence in ready:
+                            said.append(sentence)
+                            await self._emit(Msg.said(sentence))
+                            await self._speak(sentence)
                 if ev.get("tool_calls"):
                     calls.extend(ev["tool_calls"])
 
             pending += thinking.flush()
-            if pending.strip():
+            if not buffered and pending.strip():
                 said.append(pending.strip())
                 if first_word is None:
                     first_word = time.monotonic() - t0
@@ -489,7 +587,7 @@ class PipelineEngine:
             if thinking.hid:
                 self._timing["thought"] = thinking.hid
 
-            text = "".join(said)
+            text = pending.strip() if buffered else "".join(said)
 
             # A prompt-mode model answers with JSON instead of a tool-call field.
             if not calls and self.caps.get("tool_format") == "prompt":
@@ -498,6 +596,10 @@ class PipelineEngine:
                     calls, text = [parsed], ""
 
             if calls:
+                if buffered and text.strip():
+                    # The acknowledgement for a tool turn is spoken before the
+                    # tool runs; only the final answer is verified.
+                    await self._deliver_text(text)
                 self._rounds += 1
 
                 # A call this turn has already made is answered from what it
@@ -541,7 +643,7 @@ class PipelineEngine:
                     # Everything was a repeat, or the cap was reached: go
                     # straight back to the model rather than emitting nothing
                     # and leaving the turn open for ever.
-                    self._start_generation()
+                    self._start_generation(turn)
                     return
 
                 calls = fresh
@@ -577,6 +679,11 @@ class PipelineEngine:
                 # if it were the whole reply.
                 return
 
+            if buffered and text:
+                # Verify before a single word is spoken; a revised or redacted
+                # draft replaces this generation's history entry too.
+                text = await self._verified_text(turn, text)
+                await self._deliver_text(text)
             self._tick("llm", time.monotonic() - t0, first_word, text)
             if text:
                 self._history.append({"role": "assistant", "content": text})
@@ -585,9 +692,12 @@ class PipelineEngine:
             self._print_timing()
             await self._emit(Msg.turn_end())
             if self._followup:
-                # Something was injected while this answer was being produced.
+                # Something was injected or said while this answer was being
+                # produced: answer that next, with its own turn context.
                 self._followup = False
-                self._gen = asyncio.create_task(self._generate())
+                nxt = self._turn
+                self._active_turn = nxt
+                self._gen = asyncio.create_task(self._generate(nxt))
 
         except asyncio.CancelledError:
             raise
@@ -598,6 +708,57 @@ class PipelineEngine:
             self._report("the language model", self._llm, e)
             await self._emit(Msg.said(_failure_line("the language model", e)))
             await self._emit(Msg.turn_end())
+
+    async def _deliver_text(self, text: str) -> None:
+        """Emit and speak a finished answer, one sentence at a time."""
+        buf = str(text or "").strip()
+        while buf:
+            ready, buf = _take_sentences(buf)
+            for sentence in ready:
+                await self._emit(Msg.said(sentence))
+                await self._speak(sentence)
+            if not ready:
+                break
+        if buf.strip():
+            await self._emit(Msg.said(buf.strip()))
+            await self._speak(buf.strip())
+
+    async def _verified_text(self, turn: dict, draft: str) -> str:
+        """Check a buffered answer against request, plan and evidence.
+
+        Runs off the event loop and fails open: a verifier outage or bad reply
+        keeps the draft. Leaked internal markers are always redacted no matter
+        what the hook returned.
+        """
+        original = str(draft or "")
+        verify = self.turn_verify
+        if not callable(verify) or not original.strip():
+            return original
+        evidence = "\n".join(
+            str(item) for item in (turn.get("evidence") or [])
+            if str(item).strip())
+        try:
+            result = await asyncio.to_thread(
+                verify, str(turn.get("query") or ""), original,
+                plan_text=str(turn.get("block") or ""), evidence=evidence)
+        except Exception:
+            result = None
+        if isinstance(result, dict):
+            final = result.get("text")
+        elif isinstance(result, str):
+            final = result
+        else:
+            final = None
+        final = str(final or "").strip() or original
+        try:
+            from core import thinking as _thinking
+            safe = _thinking.redact_markers(final)
+            if not safe:
+                safe = _thinking.SAFE_FALLBACK if final.strip() else original
+            final = safe
+        except Exception:
+            pass
+        return _clip_text(final, 6000) or original
 
     async def _speak(self, text: str) -> None:
         if self._tts is None:
@@ -782,17 +943,12 @@ class PipelineEngine:
             return ""
         self._timing["stt"] = time.monotonic() - t0
         if text:
-            # Per-turn context is gathered from what the user actually said,
-            # in a worker thread so SQLite reads and the live window cache
-            # never stall the loop. A broken hook costs the brief, never the
-            # turn.
-            if callable(self.turn_brief):
-                self._turn_brief = ""
-                try:
-                    brief = await asyncio.to_thread(self.turn_brief, text)
-                    self._turn_brief = str(brief or "").strip()[:2000]
-                except Exception:
-                    self._turn_brief = ""
+            # Per-turn context (cognition brief and, for a non-trivial request,
+            # a thinking plan) is gathered from what the user actually said, in
+            # a worker thread so SQLite reads, the live window cache and the
+            # planner model never stall the loop. A broken hook costs the brief
+            # or the plan, never the turn.
+            self._install_turn(await self._prepare_turn(text))
             # THIS is what the user said, and the only thing that should reach
             # the activity log as "You:". Emitted here rather than in
             # `send_client_content`, which is also how the app injects system
@@ -802,7 +958,8 @@ class PipelineEngine:
             # model taking its time never looks like a dead connection.
             await self._emit(Msg.heard(text))
             await self.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]})
+                turns={"role": "user", "parts": [{"text": text}]},
+                prepared=True)
         return text
 
 
@@ -1130,6 +1287,15 @@ def _text_of(content: Any) -> str:
         return "\n".join(p.get("text", "") for p in content
                          if isinstance(p, dict) and p.get("type") == "text").strip()
     return ""
+
+
+def _clip_text(text: Any, limit: int) -> str:
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    if limit <= 3:
+        return s[:max(0, limit)]
+    return s[:limit - 3].rstrip() + "..."
 
 
 def _stringify(value: Any) -> str:
