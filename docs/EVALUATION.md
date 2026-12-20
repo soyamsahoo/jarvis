@@ -538,7 +538,30 @@ project as evaluated; these are the deltas, not a retroactive rewrite of them.
   digest files and SQLite sidecars. New `tests/test_research.py` covers parallel
   gather, caching, parallel engine calls, Wikipedia API fetch, fast-tier
   fallback, and proactive/heartbeat wrapped context.
-- **Tests** — 912 stdlib `unittest` cases covering audit, watches, memory,
+- **Per-turn cognition — brief before, capture after** — `core/cognition.py`
+  builds a bounded (default 1600 chars), untrusted-wrapped brief before a turn:
+  open loops/commitments from the temporal graph, token-overlap-ranked facts
+  relevant to the query, earlier episodes with the current session excluded
+  (`memory/episodes.py` rows now include `session`), foreground awareness and
+  active background tasks, each source isolated so one bad store cannot remove
+  the rest. Gemini Live gets a baseline brief at connect and refreshes through
+  `send_context_update`; `providers/engine_pipeline.py` gains an optional
+  `turn_brief` hook called off the event loop with the recognised user text,
+  appended to that turn's system message only. After each turn
+  `capture_turn` runs a fast-tier extraction call off the event loop looking
+  for durable facts, decisions, preferences and commitments. Items without an
+  evidence quote that appears (punctuation/case ignored) in the user's own
+  words are dropped, counts are clamped (5 facts; 3 each of decisions,
+  preferences, commitments), trivial chatter skips the model call, decisions
+  and preferences are additive, and commitments are written as `committed_to`
+  open loops with source `cognition`; superseded functional facts close via the
+  graph's temporal rules and projections are refreshed. Live tool turns merge
+  their several `turn_complete` events through `merge_turn` before capture.
+  New `tests/test_cognition.py` covers selection/wrapping/bounds, injection
+  escaping, episode session filtering, evidence grounding, caps, duplicate and
+  failure isolation, and the pipeline per-turn hook. Full suite: 931 tests, OK
+  (skipped=2).
+- **Tests** — 931 stdlib `unittest` cases covering audit, watches, memory,
   dashboard code status/cancel endpoints and controls, terminal command runner
   approval gate/shells/timeout/audit, self-model catalog/report/prompt block,
   `/self` command and Telegram hook, `self_status` tool, continuous screen
@@ -625,8 +648,12 @@ project as evaluated; these are the deltas, not a retroactive rewrite of them.
   and failures, plus status progress fields and cancellation: `/code cancel`
   idle/active replies, cancelled result wording, checkpoint raising,
   `cancel_job()` active/idle behaviour, cancelled `_run_job` completion and
-  restore-callback handling, and `_improve_folder` stopping before scanning).
-  No CI yet.
+  restore-callback handling, and `_improve_folder` stopping before scanning),
+  and the per-turn cognition slice (brief gathering, source isolation, bounds,
+  untrusted wrapping and marker escaping, episode session filtering, evidence
+  grounding against the user's words, capture caps/dedupe/supersession,
+  extraction failure isolation, tool-turn merging, and the pipeline per-turn
+  brief hook including failure clearing). No CI yet.
 
 **Still true:** there is no policy engine, sandbox, continuous screen-pixel
 understanding (the awareness layer reads the foreground title and idle clock,

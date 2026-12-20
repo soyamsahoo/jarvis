@@ -163,6 +163,12 @@ class PipelineEngine:
         # on, so push-to-talk keeps behaving exactly as it does today.
         self.auto_turn = False
         self._on_turn_end = None          # set by main.py: what to do on a flush
+        # Optional per-turn context hook (set by main.py to core.cognition).
+        # Called with the recognised user text when a turn starts; the returned
+        # brief is appended to the system message for that turn only. None by
+        # default so every existing caller sees exactly the old prompt bytes.
+        self.turn_brief = None
+        self._turn_brief = ""
         self._vad_floor = _VAD_ABSOLUTE_MIN
         self._vad_speech_ms = 0.0
         self._vad_quiet_ms = 0.0
@@ -220,7 +226,10 @@ class PipelineEngine:
 
     # ── history ──────────────────────────────────────────────────────────────
     def _messages(self) -> list[dict]:
-        msgs = [{"role": "system", "content": self._system}] if self._system else []
+        system = self._system
+        if self._turn_brief:
+            system = (system + "\n\n" + self._turn_brief).strip()
+        msgs = [{"role": "system", "content": system}] if system else []
         return msgs + self._trimmed()
 
     def _trimmed(self) -> list[dict]:
@@ -773,6 +782,17 @@ class PipelineEngine:
             return ""
         self._timing["stt"] = time.monotonic() - t0
         if text:
+            # Per-turn context is gathered from what the user actually said,
+            # in a worker thread so SQLite reads and the live window cache
+            # never stall the loop. A broken hook costs the brief, never the
+            # turn.
+            if callable(self.turn_brief):
+                self._turn_brief = ""
+                try:
+                    brief = await asyncio.to_thread(self.turn_brief, text)
+                    self._turn_brief = str(brief or "").strip()[:2000]
+                except Exception:
+                    self._turn_brief = ""
             # THIS is what the user said, and the only thing that should reach
             # the activity log as "You:". Emitted here rather than in
             # `send_client_content`, which is also how the app injects system

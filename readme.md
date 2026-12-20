@@ -31,6 +31,14 @@ routine at a glance.
 **Nothing new is installed.** The task engine, the research pipeline and the
 routines use only what the app already had.
 
+Memory now works in both directions. Before a turn, `core/cognition.py` gathers a
+short untrusted-wrapped brief (open commitments, relevant facts, earlier turns,
+what is on screen and background work in flight) and gives it to Gemini Live or
+the local pipeline for that turn. After the turn, a fast-tier capture pass keeps
+only durable facts, decisions, preferences and commitments whose evidence quote
+appears in your own words — trivial chatter skips the call, and a failed capture
+never costs the conversation.
+
 ---
 
 ## 📦 Mark LVI, in short

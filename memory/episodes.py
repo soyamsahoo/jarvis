@@ -287,11 +287,10 @@ def _has_fts(con: sqlite3.Connection) -> bool:
 
 
 def _rows(con: sqlite3.Connection, sql: str, args: tuple) -> list[dict]:
-    out = []
-    for ts, role, text in con.execute(sql, args):
-        out.append({"ts": ts, "role": role, "text": text,
-                    "time": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")})
-    return out
+    return [{
+        "ts": ts, "role": role, "text": text, "session": session or "",
+        "time": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M"),
+    } for ts, role, text, session in con.execute(sql, args)]
 
 
 def search(query: str, limit: int = 8, days: float | None = None) -> list[dict]:
@@ -306,7 +305,7 @@ def search(query: str, limit: int = 8, days: float | None = None) -> list[dict]:
         if _has_fts(con):
             try:
                 sql = (
-                    "SELECT t.ts, t.role, t.text FROM turns_fts "
+                    "SELECT t.ts, t.role, t.text, t.session FROM turns_fts "
                     "JOIN turns t ON t.id = turns_fts.rowid "
                     "WHERE turns_fts MATCH ? AND t.ts >= ? "
                     "ORDER BY bm25(turns_fts), t.ts DESC LIMIT ?"
@@ -319,7 +318,7 @@ def search(query: str, limit: int = 8, days: float | None = None) -> list[dict]:
             return []
         where = " AND ".join("lower(text) LIKE ?" for _ in terms)
         args = tuple(f"%{t}%" for t in terms) + (since, limit)
-        return _rows(con, f"SELECT ts, role, text FROM turns WHERE {where} "
+        return _rows(con, f"SELECT ts, role, text, session FROM turns WHERE {where} "
                           f"AND ts >= ? ORDER BY ts DESC LIMIT ?", args)
     except Exception:
         return []
@@ -333,7 +332,7 @@ def recent(limit: int = 10, days: float | None = None) -> list[dict]:
     try:
         con = _connect()
         try:
-            return _rows(con, "SELECT ts, role, text FROM turns WHERE ts >= ? "
+            return _rows(con, "SELECT ts, role, text, session FROM turns WHERE ts >= ? "
                               "ORDER BY ts DESC LIMIT ?", (since, limit))
         finally:
             con.close()

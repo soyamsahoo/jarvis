@@ -74,6 +74,7 @@ from core import awareness
 # (screen_process, close_camera, save_memory, manage_monitor, shutdown_jarvis,
 # system_status).
 from core import outcome
+from core import cognition
 from core.action_loader import strip_meta
 from actions.screen_processor  import _capture_camera, _capture_screen
 from actions.system_monitor    import SystemMonitor, get_system_status
@@ -380,6 +381,11 @@ _CTRL_RE = re.compile(r"<ctrl\d+>", re.IGNORECASE)
 # Transcript chunks shorter than this may legitimately repeat ("evet, evet"),
 # so only longer ones are treated as duplicates.
 _REPEAT_MIN = 12
+# How long the turn capture waits after the last turn_complete before
+# finalising on its own. A tool-using turn fires several turn_completes; the
+# next user utterance flushes immediately, and this timer only ensures the
+# last exchange of a session is not lost when nobody speaks again.
+_COGNITION_SETTLE_SECONDS = 8.0
 
 
 def _is_repeat_chunk(txt: str, buf: list) -> bool:
@@ -709,6 +715,13 @@ class JarvisLive:
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
+        # Per-turn cognition: accumulated turn text waiting to be captured
+        # and the debounce timer that finalises it; the last brief pushed to
+        # a Live session so an unchanged brief is not re-sent.
+        self._capture_parts: dict = {"user": "", "assistant": []}
+        self._capture_timer: asyncio.Task | None = None
+        self._base_system_instruction = ""
+        self._cognition_brief = ""
 
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
@@ -1081,6 +1094,141 @@ class JarvisLive:
             episodes.record(role, text)
         except Exception as e:
             print(f"[Episodes] record skipped: {e}")
+
+    # ── per-turn cognition (core/cognition.py) ──────────────────────────────
+    # The brief is injected into the system prompt (Live at connect and after
+    # each turn through send_context_update; pipeline per turn from the
+    # recognised text). Capture runs off the event loop after the turn, merges
+    # a tool-using turn's several turn_completes, and never touches a widget.
+
+    def _note_turn_for_cognition(self, user_text: str = "",
+                                 assistant_text: str = "") -> None:
+        """Accumulate turn text across tool round-trips and schedule capture."""
+        try:
+            pending, done = cognition.merge_turn(
+                getattr(self, "_capture_parts", None), user_text, assistant_text)
+            self._capture_parts = pending
+            if done:
+                self._dispatch_cognition_turn(done["user"], done["assistant"])
+            if pending.get("user") or pending.get("assistant"):
+                self._schedule_cognition_capture()
+        except Exception as e:
+            print(f"[Cognition] turn note skipped: {e}")
+
+    def _schedule_cognition_capture(self) -> None:
+        self._cancel_capture_timer()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _wait():
+            try:
+                await asyncio.sleep(_COGNITION_SETTLE_SECONDS)
+            except asyncio.CancelledError:
+                return
+            self._capture_timer = None
+            self._finalize_cognition_turn()
+
+        try:
+            self._capture_timer = self._keep_task(asyncio.create_task(_wait()))
+        except Exception as e:
+            self._capture_timer = None
+            print(f"[Cognition] timer skipped: {e}")
+
+    def _cancel_capture_timer(self) -> None:
+        task = getattr(self, "_capture_timer", None)
+        self._capture_timer = None
+        if task is None or task.done():
+            return
+        try:
+            if task is asyncio.current_task():
+                return
+        except RuntimeError:
+            pass
+        try:
+            task.cancel()
+        except Exception:
+            pass
+
+    def _finalize_cognition_turn(self) -> None:
+        pending = getattr(self, "_capture_parts", None)
+        self._capture_timer = None
+        self._capture_parts = {"user": "", "assistant": []}
+        turn = cognition.turn_from_pending(pending)
+        if not turn:
+            return
+        self._dispatch_cognition_turn(turn["user"], turn["assistant"])
+
+    def _dispatch_cognition_turn(self, user_text: str,
+                                 assistant_text: str = "") -> None:
+        self._cancel_capture_timer()
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # No loop (shutdown in progress): keep the durable memory on a
+            # daemon thread; the brief refresh only matters to a live session.
+            if user_text:
+                def _capture_only():
+                    try:
+                        cognition.capture_turn(
+                            user_text, assistant_text,
+                            assistant_name=getattr(self, "_asst_name", "JARVIS"))
+                    except Exception:
+                        pass
+                threading.Thread(target=_capture_only, daemon=True).start()
+            return
+        try:
+            self._keep_task(asyncio.create_task(
+                self._process_cognition_turn(user_text, assistant_text)))
+        except Exception as e:
+            print(f"[Cognition] capture schedule skipped: {e}")
+
+    async def _process_cognition_turn(self, user_text: str,
+                                      assistant_text: str) -> None:
+        try:
+            result = await asyncio.to_thread(
+                cognition.capture_turn, user_text, assistant_text,
+                assistant_name=getattr(self, "_asst_name", "JARVIS"))
+            if isinstance(result, dict) and result.get("created"):
+                print(f"[Cognition] captured {result['created']} new memory "
+                      f"row(s): {result.get('kinds') or {}}")
+        except Exception as e:
+            print(f"[Cognition] capture skipped: {e}")
+        try:
+            await self._refresh_cognition_brief(user_text, assistant_text)
+        except Exception as e:
+            print(f"[Cognition] brief refresh skipped: {e}")
+
+    async def _refresh_cognition_brief(self, user_text: str,
+                                       assistant_text: str = "") -> None:
+        """Push a fresh brief into a Live session; pipeline pulls its own."""
+        if getattr(self, "_engine_caps", None) is not None:
+            return
+        session = getattr(self, "session", None)
+        send = getattr(session, "send_context_update", None)
+        if not callable(send):
+            return
+        base = getattr(self, "_base_system_instruction", "") or ""
+        if not base:
+            return
+        query = (str(user_text or "") + " " +
+                 str(assistant_text or "")[:400]).strip()
+        try:
+            brief = await asyncio.to_thread(
+                cognition.build_brief, query,
+                assistant_name=getattr(self, "_asst_name", "JARVIS"))
+        except Exception:
+            brief = ""
+        if brief == getattr(self, "_cognition_brief", ""):
+            return
+        target = (base + "\n\n" + brief).strip() if brief else base
+        try:
+            await send(system_instruction=target)
+            self._cognition_brief = brief
+            print("[Cognition] context brief refreshed.")
+        except Exception as e:
+            print(f"[Cognition] context update skipped: {e}")
 
     def _on_consolidated(self, result: dict) -> None:
         """Called on the consolidation thread after an overnight run."""
@@ -1820,11 +1968,29 @@ class JarvisLive:
             parts.append(skill_index)
         parts.append(sys_prompt)
 
+        base_system = "\n".join(parts)
+        self._base_system_instruction = base_system
+        system_instruction = base_system
+        # Gemini Live gets a baseline brief at connect because its audio
+        # streams before any transcript exists; later turns refresh it through
+        # send_context_update. The local pipeline knows the user's text before
+        # generating, so it sets `engine.turn_brief` and appends a fresh brief
+        # per turn instead of carrying a stale baseline in its system prompt.
+        if self._engine_caps is None:
+            try:
+                initial_brief = cognition.initial_brief(
+                    assistant_name=self._asst_name)
+            except Exception:
+                initial_brief = ""
+            if initial_brief:
+                system_instruction = base_system + "\n\n" + initial_brief
+                self._cognition_brief = initial_brief
+
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
             input_audio_transcription={},
-            system_instruction="\n".join(parts),
+            system_instruction=system_instruction,
             # strip_meta drops this project's own `tier` / `brief` keys, which
             # exist for the local-engine tool budget and are not part of the
             # Gemini function-declaration schema — an unknown field there is a
@@ -2473,6 +2639,11 @@ class JarvisLive:
                                         print(f"[Telegram] reply failed: {_tge}")
                             out_buf = []
 
+                            # Accumulate the completed turn for post-turn
+                            # capture, merging a tool turn's several
+                            # turn_completes before one extraction call.
+                            self._note_turn_for_cognition(full_in, full_out)
+
                             if self._vision_close_pending:
                                 # This turn_complete IS the vision answer — close camera + release busy flag
                                 self._vision_close_pending = False
@@ -2483,6 +2654,10 @@ class JarvisLive:
                                 self._keep_task(asyncio.create_task(_cam_close()))
 
                     if response.tool_call:
+                        # A tool is running mid-turn: do not let the settle
+                        # timer capture the half-finished acknowledgement; the
+                        # next turn_complete (after the tool result) reschedules.
+                        self._cancel_capture_timer()
                         fn_responses = []
                         for fc in response.tool_call.function_calls:
                             print(f"[JARVIS] 📞 {fc.name}")
@@ -3255,6 +3430,11 @@ class JarvisLive:
         # engine finds it in the audio. With push-to-talk the key release is the
         # signal and the detector stays out of the way.
         engine.auto_turn = not self._ptt_enabled
+        # Per-turn cognition brief, built off the loop from the recognised
+        # user text right before generation.
+        engine.turn_brief = (
+            lambda text: cognition.build_brief(
+                text, assistant_name=getattr(self, "_asst_name", "JARVIS")))
         self._engine = engine
         try:
             yield engine
@@ -3458,6 +3638,8 @@ class JarvisLive:
                     self._vision_busy          = False
                     self._vision_last_time     = 0.0
                     self._interrupted          = False
+                    self._cancel_capture_timer()
+                    self._capture_parts = {"user": "", "assistant": []}
 
                     print("[JARVIS] Connected.")
                     if _resumed_with:
@@ -3669,6 +3851,11 @@ class JarvisLive:
                 else:
                     self._conn_backoff = 3
             finally:
+                try:
+                    self._cancel_capture_timer()
+                    self._finalize_cognition_turn()
+                except Exception:
+                    pass
                 self.session = None
                 # Only save if there was a real conversation (≥3 turns)
                 if len(self._session_log) >= 3:
